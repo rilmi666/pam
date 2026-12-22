@@ -1,0 +1,11 @@
+name = "pump-ignition-cron"
+main = "worker.js"
+compatibility_date = "2024-09-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+VERCEL_SCAN_URL = "https://NAMA-PROJECT-KAMU.vercel.app/api/scan?notify=1&interval=5m&minVolRatio=8&minTakerBuyPct=55&maxBaseRangePct=5&requireBreakout=1"
+# Set CRON_SECRET sebagai Secret:
+# npx wrangler secret put CRON_SECRET

@@ -1,0 +1,10 @@
+{
+  "name": "pump-ignition-hunter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Binance USD-M Futures Pre-Pump, Volume Spike, OI Surge & Short Squeeze Detector with Telegram Alerts (Vercel + Cloudflare Cron + PWA)",
+  "engines": {
+    "node": ">=18.x"
+  }
+}

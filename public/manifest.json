@@ -1,0 +1,10 @@
+{
+  "name": "Pump Ignition Hunter",
+  "short_name": "PumpHunter",
+  "description": "Detektor Pre-Pump, Volume Spike, OI Surge & Short Squeeze Binance USD-M Futures.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "orientation": "portrait-primary"
+}

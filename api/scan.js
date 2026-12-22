@@ -15,6 +15,12 @@
  */
 
 const FAPI_BASE = "https://fapi.binance.com";
+const DEFAULT_APP_URL = "https://w666.vercel.app";
+
+function buildWebChartUrl(symbol, interval) {
+  const base = (process.env.APP_URL || DEFAULT_APP_URL).replace(/\/+$/, "");
+  return `${base}/?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(interval)}`;
+}
 const ALLOWED_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h"]);
 const INTERVAL_SEC_MAP = {
   "1m": 60,
@@ -124,17 +130,23 @@ async function checkAndSetCooldown(key, ttlSec) {
   return true;
 }
 
-async function sendTelegram(botToken, chatId, html) {
+async function sendTelegram(botToken, chatId, html, buttonText = "", buttonUrl = "") {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+  const payload = {
+    chat_id: chatId,
+    text: html,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  };
+  if (buttonText && buttonUrl) {
+    payload.reply_markup = {
+      inline_keyboard: [[{ text: buttonText, url: buttonUrl }]],
+    };
+  }
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: html,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-    }),
+    body: JSON.stringify(payload),
   });
   return res.ok;
 }
@@ -341,7 +353,7 @@ export function formatAlertHtml(hit, cfg) {
     `💸 Funding: <b>${hit.fundingPct >= 0 ? "+" : ""}${hit.fundingPct.toFixed(4)}%</b>`,
     oiLine + distWarn,
     ``,
-    `<a href="https://www.binance.com/en/futures/${hit.symbol}">Buka ${coin} di Binance Futures →</a>`,
+    `<a href="${buildWebChartUrl(hit.symbol, tf)}">Buka ${coin} di web</a>`,
   ].join("\n");
 }
 
@@ -503,7 +515,15 @@ export default async function handler(req, res) {
           skippedCooldown++;
           continue;
         }
-        const ok = await sendTelegram(botToken, chatId, formatAlertHtml(hit, cfg));
+        const coin = hit.symbol.replace(/USDT$/i, "");
+        const webUrl = buildWebChartUrl(hit.symbol, cfg.interval);
+        const ok = await sendTelegram(
+          botToken,
+          chatId,
+          formatAlertHtml(hit, cfg),
+          `Buka ${coin} di web`,
+          webUrl
+        );
         if (ok) telegramSent++;
       }
     }
@@ -511,6 +531,7 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).json({
       ok: true,
+      appUrl: (process.env.APP_URL || DEFAULT_APP_URL).replace(/\/+$/, ""),
       mode: cfg.mode,
       interval: cfg.interval,
       scannedAt: formatWibTime(Date.now()),

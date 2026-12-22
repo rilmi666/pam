@@ -292,6 +292,10 @@
     let activeMode = "ignition";
     let autoTimer = null;
     let scanning = false;
+    let appBaseUrl = "https://w666.vercel.app";
+    function webChartUrl(sym, tf) {
+      return `${appBaseUrl.replace(/\/+$/, "")}/?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}`;
+    }
 
     const PRESETS = {
       ignition: {
@@ -480,7 +484,7 @@
             </div>
             <div class="hit-foot">
               <span>Candle ${h.openTime} WIB • Vol ${fmtUsd(h.quoteVol)} (avg ${fmtUsd(h.avgVol)})</span>
-              <a class="link-btn" href="https://www.binance.com/en/futures/${h.symbol}" target="_blank" rel="noopener">Binance Futures →</a>
+              <a class="link-btn" href="${webChartUrl(h.symbol, h.interval)}" target="_blank" rel="noopener">Buka ${shortSym(h.symbol)} di web →</a>
             </div>
           </div>
         `;
@@ -499,7 +503,7 @@
         const fCls = r.fundingPct < 0 ? "pos" : "";
         return `
           <tr>
-            <td><a class="link-btn" href="https://www.binance.com/en/futures/${r.symbol}" target="_blank" rel="noopener">${shortSym(r.symbol)}</a></td>
+            <td><a class="link-btn" href="${webChartUrl(r.symbol, r.interval)}" target="_blank" rel="noopener">${shortSym(r.symbol)}</a></td>
             <td class="num">${r.volRatio.toFixed(1)}×</td>
             <td class="num">${Number.isFinite(r.paceRatio) ? r.paceRatio.toFixed(1) + "×" : "-"}</td>
             <td class="num pos">+${r.movePct.toFixed(2)}%</td>
@@ -528,6 +532,7 @@
         const res = await fetch(`/api/scan?${params.toString()}`, { cache: "no-store" });
         const data = await res.json();
         if (!data.ok) throw new Error(data.error || "API error");
+        if (data.appUrl) appBaseUrl = data.appUrl;
         renderHits(data.hits || []);
         renderRadar(data.radar || []);
         $("metaInfo").textContent =

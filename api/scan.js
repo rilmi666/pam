@@ -4,17 +4,25 @@
  *
  * Fitur utama:
  * 1. Closed-candle baseline (tidak terdistorsi candle yang sedang meledak)
- * 2. Volume Spike Ratio vs rata-rata N candle sebelumnya
+ * 2. Hybrid Volume Pace: menangkap ledakan volume sejak awal candle (≥45s) via proyeksi pace,
+ *    tetap dikawal syarat minimal raw volume supaya bebas false alarm detik pertama
  * 3. Dead-Flat Base / Kompresi Range sebelum breakout
  * 4. Taker Buy Dominance % (dari klines[10]) -> bedakan akumulasi vs distribusi jual
  * 5. Funding Rate massal (1 call /fapi/v1/premiumIndex) -> deteksi Short Squeeze
- * 6. Enrichment Open Interest Change % (/futures/data/openInterestHist) khusus untuk hit & top radar
+ * 6. Enrichment Open Interest Change % (/futures/data/openInterestHist) untuk hits & top radar
  * 7. Anti-spam cooldown Telegram (Upstash Redis REST jika diset, fallback memory cache)
  * 8. Ignition Score (0-100) untuk prioritas sinyal terbaik
  */
 
 const FAPI_BASE = "https://fapi.binance.com";
 const ALLOWED_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h"]);
+const INTERVAL_SEC_MAP = {
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+};
 const OI_PERIOD_MAP = {
   "1m": "5m",
   "5m": "5m",
@@ -97,7 +105,7 @@ async function checkAndSetCooldown(key, ttlSec) {
       );
       if (res.ok) {
         const data = await res.json();
-        return data.result === "OK"; // true = boleh kirim, false = masih cooldown
+        return data.result === "OK";
       }
     } catch (_) {
       // fallback ke memory cache
@@ -108,7 +116,6 @@ async function checkAndSetCooldown(key, ttlSec) {
   const exp = memoryCooldown.get(key) || 0;
   if (now < exp) return false;
   memoryCooldown.set(key, now + ttlSec * 1000);
-  // Bersihkan entri lama sesekali
   if (memoryCooldown.size > 500) {
     for (const [k, v] of memoryCooldown.entries()) {
       if (now >= v) memoryCooldown.delete(k);
@@ -134,8 +141,11 @@ async function sendTelegram(botToken, chatId, html) {
 
 export function calcIgnitionScore(m) {
   let score = 0;
-  // 1) Volume spike ratio (maks 35)
-  score += Math.min(35, (Math.log2(Math.max(1, m.volRatio)) / Math.log2(32)) * 35);
+  // 1) Volume spike efektif (pakai max antara raw & pace yang tervalidasi, maks 35)
+  const effectiveVol = Number.isFinite(m.paceRatio)
+    ? Math.max(m.volRatio, Math.min(m.paceRatio, 64))
+    : m.volRatio;
+  score += Math.min(35, (Math.log2(Math.max(1, effectiveVol)) / Math.log2(32)) * 35);
   // 2) Taker buy dominance (maks 20)
   if (m.takerBuyPct >= 50) {
     score += Math.min(20, ((m.takerBuyPct - 50) / 30) * 20);
@@ -153,7 +163,7 @@ export function calcIgnitionScore(m) {
   return Math.round(Math.min(100, score));
 }
 
-export function evaluateSymbol(symbol, klines, meta, cfg) {
+export function evaluateSymbol(symbol, klines, meta, cfg, nowMs = Date.now()) {
   if (!Array.isArray(klines) || klines.length < cfg.lookback + 1) {
     return { hit: null, radar: null };
   }
@@ -190,8 +200,15 @@ export function evaluateSymbol(symbol, klines, meta, cfg) {
     return { hit: null, radar: null };
   }
 
-  const baseRangePct = ((prevHigh - prevLow) / prevLow) * 100;
+  // Hitung durasi berjalan candle saat ini & Volume Pace (proyeksi ke 1 candle penuh)
+  const intervalSec = INTERVAL_SEC_MAP[cfg.interval] || 300;
+  const elapsedSec = Math.min(intervalSec, Math.max(1, (nowMs - openTimeMs) / 1000));
+  const minPaceSec = Math.min(intervalSec, cfg.minElapsedSec ?? 45);
   const volRatio = quoteVol / avgVol;
+  const paceReady = elapsedSec >= minPaceSec;
+  const paceRatio = paceReady ? volRatio * (intervalSec / elapsedSec) : null;
+
+  const baseRangePct = ((prevHigh - prevLow) / prevLow) * 100;
   const movePct = ((closeP - openP) / openP) * 100;
   const highMovePct = ((highP - openP) / openP) * 100;
   const upperWickPct = highP > closeP ? ((highP - closeP) / highP) * 100 : 0;
@@ -200,11 +217,30 @@ export function evaluateSymbol(symbol, klines, meta, cfg) {
   const fundingPct = meta.fundingPct ?? 0;
   const vol24h = meta.vol24h ?? 0;
 
+  // Trigger volume:
+  // - Mode hybrid (default): lolos jika RAW >= minVolRatio ATAU (candle ≥ minElapsedSec & RAW >= minRawFloor & PACE >= minVolRatio)
+  // - Mode raw: hanya RAW >= minVolRatio
+  const volTriggerRaw = volRatio >= cfg.minVolRatio;
+  const volTriggerPace =
+    cfg.useHybridPace !== false &&
+    paceReady &&
+    volRatio >= (cfg.minRawFloor ?? 3.0) &&
+    paceRatio !== null &&
+    paceRatio >= cfg.minVolRatio;
+
+  const triggerSource = volTriggerRaw
+    ? "RAW"
+    : volTriggerPace
+    ? "PACE"
+    : null;
+
   const baseItem = {
     symbol,
     interval: cfg.interval,
     openTimeMs,
     openTime: formatWibTime(openTimeMs),
+    elapsedSec: Math.round(elapsedSec),
+    intervalSec,
     open: openP,
     high: highP,
     low: lowP,
@@ -215,6 +251,9 @@ export function evaluateSymbol(symbol, klines, meta, cfg) {
     quoteVol,
     avgVol,
     volRatio,
+    paceRatio,
+    paceReady,
+    triggerSource,
     movePct,
     highMovePct,
     upperWickPct,
@@ -230,7 +269,7 @@ export function evaluateSymbol(symbol, klines, meta, cfg) {
 
   const isModeSqueeze = cfg.mode === "squeeze";
   const passesBase =
-    volRatio >= cfg.minVolRatio &&
+    (volTriggerRaw || volTriggerPace) &&
     quoteVol >= cfg.minCurrQuoteVol &&
     movePct >= cfg.minMovePct &&
     movePct <= cfg.maxMovePct &&
@@ -278,26 +317,31 @@ export function formatAlertHtml(hit, cfg) {
   const shortTime = hit.openTime.slice(0, 5);
   const squeezeTag = hit.fundingPct <= -0.01 ? " 🔥 <i>Squeeze</i>" : "";
   const breakTag = hit.breakout ? " • Breakout ✅" : "";
+  const srcTag = hit.triggerSource === "PACE" ? " • ⚡<i>Early Pace</i>" : "";
   const distWarn =
     hit.takerBuyPct < 52 || hit.upperWickPct >= 3.0
       ? `\n⚠️ <i>Hati-hati pucuk / distribusi (wick atas ${hit.upperWickPct.toFixed(1)}%)</i>`
       : "";
+
+  const paceTxt = Number.isFinite(hit.paceRatio)
+    ? ` | Pace <b>${hit.paceRatio.toFixed(1)}×</b> (${hit.elapsedSec}s/${hit.intervalSec}s)`
+    : "";
 
   const oiLine = Number.isFinite(hit.oiChangePct)
     ? `🧲 OI Δ: <b>${hit.oiChangePct >= 0 ? "+" : ""}${hit.oiChangePct.toFixed(2)}%</b> (${formatUsd(hit.oiValueUsd)})`
     : `🧲 OI Δ: <i>n/a</i>`;
 
   return [
-    `🚨 <b>IGNITION ${tf}: ${coin}</b>${squeezeTag}`,
+    `🚨 <b>IGNITION ${tf}: ${coin}</b>${squeezeTag}${srcTag}`,
     `🕒 ${shortTime} WIB • Score: <b>${hit.score}/100</b>${breakTag}`,
     `📈 Move: <b>+${hit.movePct.toFixed(2)}%</b> (${formatPrice(hit.open)} → ${formatPrice(hit.close)})`,
-    `💥 Vol Spike: <b>${hit.volRatio.toFixed(1)}×</b> (${formatUsd(hit.quoteVol)} vs avg ${formatUsd(hit.avgVol)})`,
+    `💥 Vol Raw: <b>${hit.volRatio.toFixed(1)}×</b> (${formatUsd(hit.quoteVol)} vs avg ${formatUsd(hit.avgVol)})${paceTxt}`,
     `🟢 Taker Buy: <b>${hit.takerBuyPct.toFixed(1)}%</b>`,
     `📦 Base (${cfg.lookback}c): <b>${hit.baseRangePct.toFixed(2)}%</b> • Vol 24h: ${formatUsd(hit.vol24h)}`,
     `💸 Funding: <b>${hit.fundingPct >= 0 ? "+" : ""}${hit.fundingPct.toFixed(4)}%</b>`,
     oiLine + distWarn,
     ``,
-    `<a href="https://www.binance.com/en/futures/${hit.symbol}">Buka ${hit.symbol} di Binance Futures →</a>`,
+    `<a href="https://www.binance.com/en/futures/${hit.symbol}">Buka ${coin} di Binance Futures →</a>`,
   ].join("\n");
 }
 
@@ -323,6 +367,9 @@ export default async function handler(req, res) {
     interval,
     lookback: Math.round(parseNum(q.lookback ?? 20, 20, 10, 60)),
     minVolRatio: parseNum(q.minVolRatio ?? 8.0, 8.0, 2.0, 200.0),
+    useHybridPace: parseBool(q.useHybridPace, true),
+    minRawFloor: parseNum(q.minRawFloor ?? 3.0, 3.0, 0.5, 50.0),
+    minElapsedSec: Math.round(parseNum(q.minElapsedSec ?? 45, 45, 10, 300)),
     minCurrQuoteVol: parseNum(q.minCurrQuoteVol ?? 100_000, 100_000, 0, 100_000_000),
     minMovePct: parseNum(q.minMovePct ?? 0.8, 0.8, 0.1, 30.0),
     maxMovePct: parseNum(q.maxMovePct ?? 15.0, 15.0, 1.0, 100.0),
@@ -388,12 +435,13 @@ export default async function handler(req, res) {
       candidates = candidates.slice(0, cfg.topN);
     }
 
+    const nowMs = Date.now();
     const results = await runInBatches(candidates, 80, (symbol) =>
       fetchJson(
         `${FAPI_BASE}/fapi/v1/klines?symbol=${symbol}&interval=${cfg.interval}&limit=${cfg.lookback + 1}`,
         2800
       ).then((klines) =>
-        evaluateSymbol(symbol, klines, metaMap.get(symbol) || {}, cfg)
+        evaluateSymbol(symbol, klines, metaMap.get(symbol) || {}, cfg, nowMs)
       )
     );
 
@@ -410,13 +458,17 @@ export default async function handler(req, res) {
       if (r.value.radar) radarAll.push(r.value.radar);
     }
 
-    // Ambil 15 radar teratas (candle hijau, urut vol spike)
+    // Urutkan radar berdasarkan paceRatio (jika sudah ready) atau raw volRatio
+    const sortVolKey = (x) =>
+      cfg.useHybridPace && Number.isFinite(x.paceRatio)
+        ? Math.max(x.volRatio, x.paceRatio)
+        : x.volRatio;
+
     const radar = radarAll
       .filter((x) => x.movePct > 0)
-      .sort((a, b) => b.volRatio - a.volRatio)
+      .sort((a, b) => sortVolKey(b) - sortVolKey(a))
       .slice(0, 15);
 
-    // Enrich OI Change % khusus untuk hits + 10 radar teratas agar tetap < 10 detik
     const enrichTargets = [];
     const seen = new Set();
     for (const it of [...hits.slice(0, 10), ...radar.slice(0, 10)]) {
@@ -429,15 +481,14 @@ export default async function handler(req, res) {
       await enrichOpenInterest(enrichTargets, cfg.interval);
     }
 
-    // Filter tambahan OI jika user set minOiChangePct > -100
     if (cfg.minOiChangePct > -100) {
       hits = hits.filter(
         (h) => Number.isFinite(h.oiChangePct) && h.oiChangePct >= cfg.minOiChangePct
       );
     }
 
-    hits.sort((a, b) => b.score - a.score || b.volRatio - a.volRatio);
-    radar.sort((a, b) => b.volRatio - a.volRatio);
+    hits.sort((a, b) => b.score - a.score || sortVolKey(b) - sortVolKey(a));
+    radar.sort((a, b) => sortVolKey(b) - sortVolKey(a));
 
     let telegramSent = 0;
     let skippedCooldown = 0;

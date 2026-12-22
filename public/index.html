@@ -122,7 +122,12 @@
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td {
-      padding: 9px 6px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap;
+      padding: 8px 4px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap;
+    }
+    @media (max-width: 520px) {
+      table { font-size: 11.5px; }
+      th, td { padding: 7px 3px; }
+      th { font-size: 10px; }
     }
     th { font-size: 11px; color: var(--muted); font-weight: 600; }
     td.num, th.num { text-align: right; }
@@ -160,6 +165,7 @@
       <div class="controls-row">
         <button id="scanBtn" class="primary">Scan Market Sekarang</button>
         <label class="toggle"><input id="requireBreakout" type="checkbox" checked /> Wajib Breakout</label>
+        <label class="toggle"><input id="useHybridPace" type="checkbox" checked /> Hybrid Pace</label>
       </div>
 
       <div class="grid">
@@ -174,8 +180,16 @@
           </select>
         </div>
         <div class="field">
-          <label>Min Vol Spike (×)</label>
+          <label>Min Vol / Pace (×)</label>
           <input id="minVolRatio" type="number" step="1" min="2" max="100" value="8" />
+        </div>
+        <div class="field">
+          <label>Raw Vol Floor (×)</label>
+          <input id="minRawFloor" type="number" step="0.5" min="0.5" max="20" value="3" />
+        </div>
+        <div class="field">
+          <label>Min Elapsed (dtk)</label>
+          <input id="minElapsedSec" type="number" step="5" min="10" max="240" value="45" />
         </div>
         <div class="field">
           <label>Min Move (%)</label>
@@ -246,7 +260,8 @@
         <thead>
           <tr>
             <th>Pair</th>
-            <th class="num">Vol ×</th>
+            <th class="num">Raw ×</th>
+            <th class="num">Pace ×</th>
             <th class="num">Move %</th>
             <th class="num">Buy %</th>
             <th class="num">OI Δ%</th>
@@ -256,7 +271,7 @@
           </tr>
         </thead>
         <tbody id="radarBody">
-          <tr><td colspan="8" class="empty">Menunggu scan pertama...</td></tr>
+          <tr><td colspan="9" class="empty">Menunggu scan pertama...</td></tr>
         </tbody>
       </table>
     </div>
@@ -303,6 +318,10 @@
 
     const $ = (id) => document.getElementById(id);
 
+    function shortSym(s) {
+      return String(s || "").replace(/USDT$/i, "");
+    }
+
     function fmtPrice(p) {
       if (!Number.isFinite(p)) return "-";
       if (p >= 1000) return p.toFixed(2);
@@ -333,6 +352,9 @@
         maxVol24h: String(Number($("maxVol24hM").value || 0) * 1_000_000),
         cooldownMin: $("cooldownMin").value || "15",
         requireBreakout: $("requireBreakout").checked ? "1" : "0",
+        useHybridPace: $("useHybridPace").checked ? "1" : "0",
+        minRawFloor: $("minRawFloor").value || "3",
+        minElapsedSec: $("minElapsedSec").value || "45",
         autoRefresh: $("autoRefresh").value || "30000",
       };
     }
@@ -387,6 +409,9 @@
         if (c.maxVol24hM !== undefined) $("maxVol24hM").value = c.maxVol24hM;
         if (c.cooldownMin) $("cooldownMin").value = c.cooldownMin;
         if (c.requireBreakout !== undefined) $("requireBreakout").checked = c.requireBreakout !== "0";
+        if (c.useHybridPace !== undefined) $("useHybridPace").checked = c.useHybridPace !== "0";
+        if (c.minRawFloor) $("minRawFloor").value = c.minRawFloor;
+        if (c.minElapsedSec) $("minElapsedSec").value = c.minElapsedSec;
         if (c.autoRefresh !== undefined) $("autoRefresh").value = c.autoRefresh;
       } catch (_) {}
     }
@@ -398,6 +423,9 @@
         mode: cfg.mode,
         interval: cfg.interval,
         minVolRatio: cfg.minVolRatio,
+        useHybridPace: cfg.useHybridPace,
+        minRawFloor: cfg.minRawFloor,
+        minElapsedSec: cfg.minElapsedSec,
         minMovePct: cfg.minMovePct,
         maxMovePct: cfg.maxMovePct,
         maxBaseRangePct: cfg.maxBaseRangePct,
@@ -432,15 +460,16 @@
         return `
           <div class="hit-card ${isWarn ? "warn" : ""}">
             <div class="hit-top">
-              <span class="sym">${h.symbol}</span>
+              <span class="sym">${shortSym(h.symbol)}</span>
               <div>
+                ${h.triggerSource === "PACE" ? '<span class="pill amber">⚡ EARLY PACE</span> ' : ""}
                 ${h.fundingPct <= -0.01 ? '<span class="pill amber">SQUEEZE</span> ' : ""}
                 ${isWarn ? '<span class="pill red">WICK ATAS</span> ' : ""}
                 <span class="pill">SCORE ${h.score}</span>
               </div>
             </div>
             <div class="stats">
-              <div class="stat-box"><span>Vol Spike</span><b>${h.volRatio.toFixed(1)}×</b></div>
+              <div class="stat-box"><span>Vol Raw / Pace</span><b>${h.volRatio.toFixed(1)}× / ${Number.isFinite(h.paceRatio) ? h.paceRatio.toFixed(1) + "×" : "-"}</b></div>
               <div class="stat-box"><span>Move</span><b>+${h.movePct.toFixed(2)}%</b></div>
               <div class="stat-box"><span>Taker Buy</span><b>${h.takerBuyPct.toFixed(1)}%</b></div>
               <div class="stat-box"><span>OI Δ</span><b>${oiTxt}</b></div>
@@ -460,7 +489,7 @@
 
     function renderRadar(radar) {
       if (!radar || !radar.length) {
-        $("radarBody").innerHTML = '<tr><td colspan="8" class="empty">Tidak ada data radar.</td></tr>';
+        $("radarBody").innerHTML = '<tr><td colspan="9" class="empty">Tidak ada data radar.</td></tr>';
         return;
       }
       $("radarBody").innerHTML = radar.map((r) => {
@@ -470,8 +499,9 @@
         const fCls = r.fundingPct < 0 ? "pos" : "";
         return `
           <tr>
-            <td><a class="link-btn" href="https://www.binance.com/en/futures/${r.symbol}" target="_blank" rel="noopener">${r.symbol}</a></td>
+            <td><a class="link-btn" href="https://www.binance.com/en/futures/${r.symbol}" target="_blank" rel="noopener">${shortSym(r.symbol)}</a></td>
             <td class="num">${r.volRatio.toFixed(1)}×</td>
+            <td class="num">${Number.isFinite(r.paceRatio) ? r.paceRatio.toFixed(1) + "×" : "-"}</td>
             <td class="num pos">+${r.movePct.toFixed(2)}%</td>
             <td class="num">${r.takerBuyPct.toFixed(0)}%</td>
             <td class="num">${oiTxt}</td>
@@ -526,7 +556,7 @@
       btn.addEventListener("click", () => applyPreset(btn.dataset.preset))
     );
     [
-      "interval", "requireBreakout", "minVolRatio", "minMovePct", "maxMovePct",
+      "interval", "requireBreakout", "useHybridPace", "minVolRatio", "minRawFloor", "minElapsedSec", "minMovePct", "maxMovePct",
       "maxBaseRangePct", "minTakerBuyPct", "maxFundingPct", "minOiChangePct",
       "minVol24hM", "maxVol24hM", "cooldownMin",
     ].forEach((id) => $(id).addEventListener("change", saveCfg));
